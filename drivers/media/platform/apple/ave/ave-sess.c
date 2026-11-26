@@ -45,6 +45,24 @@ static bool ave_cbr_pad;
 module_param_named(cbr_pad, ave_cbr_pad, bool, 0644);
 MODULE_PARM_DESC(cbr_pad, "Pad CBR frames with filler NALs (default: off)");
 
+/*
+ * 6070 encodes ALIGN(height, 16) and reads the width as the pitch. A nonzero
+ * crop offset also slides every later inter frame by three times that offset,
+ * and the Start command has only one crop field, shared with the SPS. When
+ * this is on, the driver presents a packed, edge-extended picture, leaves
+ * those crop fields at 0, and writes the visible rectangle into the output
+ * SPS. Off restores the old command (geom_fix=0) for an A/B on one boot.
+ */
+static bool ave_geom_fix = true;
+module_param_named(geom_fix, ave_geom_fix, bool, 0644);
+MODULE_PARM_DESC(geom_fix,
+		 "Pack unaligned 6070 frames and patch the SPS crop (default: on)");
+
+bool ave_geom_fix_on(void)
+{
+	return READ_ONCE(ave_geom_fix);
+}
+
 #define AVE_H264_BASELINE 2
 #define AVE_H264_MAIN 4
 #define AVE_H264_HIGH 6
@@ -783,6 +801,7 @@ static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 		ave_free(ave, &sess->slot[s].aux);
 		ave_free(ave, &sess->slot[s].extra);
 		ave_free(ave, &sess->slot[s].bounce);
+		ave_free(ave, &sess->slot[s].coded_src);
 		ave_vb2_put(sess->slot[s].input_mem);
 		sess->slot[s].input_mem = NULL;
 		ave_vb2_put(sess->slot[s].output_mem);
@@ -803,6 +822,84 @@ static void ave_note_copy(struct ave_ctx *ctx, u32 stride, const char *how)
 }
 
 /*
+ * 6070 reads the picture width as the pitch and crops with the same fields
+ * the SPS uses. A stride wider than the width walks every row, and a nonzero
+ * crop drifts inter frames. Present a packed buffer (pitch == width in
+ * bytes) of p->ch luma rows, replicating the last luma and chroma rows into
+ * the coded padding, and point the process command at it. Aligned pictures
+ * (720p, 256x144, 320x192) take the firmware the client's own buffer.
+ */
+static int ave_sess_pack_6070(struct ave_ctx *ctx, unsigned int slot,
+			      struct vb2_v4l2_buffer *src, dma_addr_t *input)
+{
+	struct ave_session *sess = ctx->sess;
+	const struct ave_params *p = &sess->p;
+	struct ave_slot *s = &sess->slot[slot];
+	u32 width_bytes = ALIGN(p->width, 2) * p->sample_bytes;
+	u32 src_pitch = p->stride;
+	u32 dst_pitch = width_bytes;
+	u32 luma = p->height;
+	u32 chroma = DIV_ROUND_UP(p->height, 2);
+	u32 dst_luma = p->ch;
+	u32 dst_chroma = p->ch / 2;
+	size_t need;
+	const u8 *from;
+	u8 *to, *uv;
+	const u8 *suv;
+	struct ave_buf *b;
+	int ret;
+
+	if (!ave_geom_fix_on() || ctx->ave->layout->kind != AVE_LAYOUT_6070)
+		return 0;
+	if (!dst_pitch || (dst_pitch == src_pitch && dst_luma == luma))
+		return 0;
+	if (dst_luma < luma || dst_chroma < chroma)
+		return -EINVAL;
+
+	b = &s->coded_src;
+	need = (size_t)dst_pitch * (dst_luma + dst_chroma);
+	if (b->cpu && b->size < need)
+		ave_free(ctx->ave, b);
+	ret = ave_alloc(ctx->ave, b, need, 0);
+	if (ret) {
+		dev_err(ctx->ave->dev, "no room to pack a %ux%u frame\n", p->width, p->height);
+		return ret;
+	}
+
+	if (s->bounce.cpu && *input == s->bounce.dma)
+		from = s->bounce.cpu;
+	else {
+		from = vb2_plane_vaddr(&src->vb2_buf, 0);
+		if (!from) {
+			dev_err(ctx->ave->dev, "cannot map an OUTPUT buffer to pack it\n");
+			return -EFAULT;
+		}
+		from += src->vb2_buf.planes[0].data_offset;
+	}
+
+	to = b->cpu;
+	for (u32 y = 0; y < luma; y++)
+		memcpy(to + (size_t)y * dst_pitch, from + (size_t)y * src_pitch, width_bytes);
+	for (u32 y = luma; y < dst_luma; y++)
+		memcpy(to + (size_t)y * dst_pitch, to + (size_t)(luma - 1) * dst_pitch,
+		       width_bytes);
+	uv = to + (size_t)dst_pitch * dst_luma;
+	suv = from + (size_t)src_pitch * luma;
+	for (u32 y = 0; y < chroma; y++)
+		memcpy(uv + (size_t)y * dst_pitch, suv + (size_t)y * src_pitch, width_bytes);
+	for (u32 y = chroma; y < dst_chroma; y++)
+		memcpy(uv + (size_t)y * dst_pitch, uv + (size_t)(chroma - 1) * dst_pitch,
+		       width_bytes);
+
+	s->fw_pitch = dst_pitch;
+	s->fw_luma_rows = dst_luma;
+	*input = b->dma;
+	dev_dbg(ctx->ave->dev, "packed %ux%u stride %u to pitch %u, %u luma rows\n",
+		p->width, p->height, src_pitch, dst_pitch, dst_luma);
+	return 0;
+}
+
+/*
  * The input picture for @slot, as a DART address. The encoder reads NV12 (P010)
  * with the 64-byte aligned stride S_FMT reported and chroma right after
  * height luma lines. Some clients (ffmpeg's v4l2m2m encoder) fill the
@@ -820,17 +917,22 @@ int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffe
 	u32 used = vb2_get_plane_payload(vb, 0) - min(off, vb2_get_plane_payload(vb, 0));
 	u32 crows = DIV_ROUND_UP(p->height, 2), rows = p->height + crows;
 	u32 width = ALIGN(p->width, 2) * p->sample_bytes, stride;
-	struct ave_buf *b = &sess->slot[slot].bounce;
+	struct ave_slot *s = &sess->slot[slot];
+	struct ave_buf *b = &s->bounce;
 	const u8 *from;
 	u8 *to;
 	int ret;
 
+	s->fw_pitch = 0;
+	s->fw_luma_rows = 0;
 	*input = vb2_dma_contig_plane_dma_addr(vb, 0) + off;
 	if (!used || used >= p->stride * rows || used % rows || used / rows < width) {
-		if (IS_ALIGNED(*input, 64))
-			return 0;
-		dev_err(ctx->ave->dev, "OUTPUT plane at %pad is not 64-byte aligned\n", input);
-		return -EINVAL;
+		if (!IS_ALIGNED(*input, 64)) {
+			dev_err(ctx->ave->dev, "OUTPUT plane at %pad is not 64-byte aligned\n",
+				input);
+			return -EINVAL;
+		}
+		return ave_sess_pack_6070(ctx, slot, src, input);
 	}
 	stride = used / rows;
 
@@ -854,7 +956,7 @@ int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffe
 		for (u32 y = rows; y-- > 0;)
 			memmove(to + y * p->stride, from + y * stride, width);
 		ave_note_copy(ctx, stride, "in place");
-		return 0;
+		return ave_sess_pack_6070(ctx, slot, src, input);
 	}
 
 	ret = ave_alloc(ctx->ave, b, p->stride * rows, 0);
@@ -867,7 +969,7 @@ int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffe
 		memcpy(to + y * p->stride, from + y * stride, width);
 	ave_note_copy(ctx, stride, "to a copy");
 	*input = b->dma;
-	return 0;
+	return ave_sess_pack_6070(ctx, slot, src, input);
 }
 
 /* Debug map of the session buffers, to match DART faults to a buffer. */
@@ -1401,6 +1503,210 @@ static int ave_stamp_commit(u8 *buf, size_t room, size_t *len, size_t nal,
 	memcpy(buf + nal + hdr, escaped, esc_len);
 	*len = need;
 	return 0;
+}
+
+/* ue(v): floor(log2(v + 1)) zero bits, then the bits of v + 1. */
+static int ave_bit_ue_put(u8 *b, size_t cap_bits, size_t *pos, u32 v)
+{
+	u32 x, t;
+	unsigned int bits = 0;
+
+	if (v == U32_MAX)
+		return -1;
+	x = v + 1;
+	t = x;
+	while (t > 1) {
+		t >>= 1;
+		bits++;
+	}
+	if (bits && ave_bit_put(b, cap_bits, pos, 0, bits))
+		return -1;
+	return ave_bit_put(b, cap_bits, pos, x, bits + 1);
+}
+
+struct ave_crop_span {
+	size_t flag; /* bit index of frame_cropping / conformance_window flag */
+	size_t tail; /* first bit after that flag and its four offsets */
+};
+
+/* Stops at frame_cropping_flag. Same prefix as ave_h264_timing_bit. */
+static int ave_h264_crop_span(const u8 *rbsp, size_t nbytes, struct ave_crop_span *sp)
+{
+	size_t nbits = nbytes * 8;
+	size_t pos = 0;
+	u32 profile, v;
+
+	if (ave_bit_get(rbsp, nbits, &pos, 8, &profile) ||
+	    ave_bit_get(rbsp, nbits, &pos, 8, &v) ||
+	    ave_bit_get(rbsp, nbits, &pos, 8, &v) ||
+	    ave_bit_ue(rbsp, nbits, &pos, &v))
+		return -1;
+	if (profile == 100 || profile == 110 || profile == 122 || profile == 244 ||
+	    profile == 44 || profile == 83 || profile == 86 || profile == 118 ||
+	    profile == 128 || profile == 138 || profile == 139 || profile == 134 ||
+	    profile == 135) {
+		u32 chroma;
+
+		if (ave_bit_ue(rbsp, nbits, &pos, &chroma))
+			return -1;
+		if (chroma == 3 && ave_bit_get(rbsp, nbits, &pos, 1, &v))
+			return -1;
+		if (ave_bit_ue(rbsp, nbits, &pos, &v) ||
+		    ave_bit_ue(rbsp, nbits, &pos, &v) ||
+		    ave_bit_get(rbsp, nbits, &pos, 1, &v) ||
+		    ave_bit_get(rbsp, nbits, &pos, 1, &v))
+			return -1;
+		if (v)
+			return -1; /* scaling lists */
+	}
+	if (ave_bit_ue(rbsp, nbits, &pos, &v))
+		return -1;
+	if (ave_bit_ue(rbsp, nbits, &pos, &v))
+		return -1;
+	if (v == 0) {
+		if (ave_bit_ue(rbsp, nbits, &pos, &v))
+			return -1;
+	} else if (v != 2) {
+		return -1;
+	}
+	if (ave_bit_ue(rbsp, nbits, &pos, &v) ||
+	    ave_bit_get(rbsp, nbits, &pos, 1, &v) ||
+	    ave_bit_ue(rbsp, nbits, &pos, &v) ||
+	    ave_bit_ue(rbsp, nbits, &pos, &v) ||
+	    ave_bit_get(rbsp, nbits, &pos, 1, &v))
+		return -1;
+	if (!v && ave_bit_get(rbsp, nbits, &pos, 1, &v))
+		return -1;
+	if (ave_bit_get(rbsp, nbits, &pos, 1, &v))
+		return -1; /* direct_8x8_inference_flag */
+	sp->flag = pos;
+	if (ave_bit_get(rbsp, nbits, &pos, 1, &v))
+		return -1;
+	if (v) {
+		for (int i = 0; i < 4; i++)
+			if (ave_bit_ue(rbsp, nbits, &pos, &v))
+				return -1;
+	}
+	sp->tail = pos;
+	return 0;
+}
+
+/* Stops at conformance_window_flag. Same prefix as ave_hevc_timing_bit. */
+static int ave_hevc_crop_span(const u8 *rbsp, size_t nbytes, struct ave_crop_span *sp)
+{
+	size_t nbits = nbytes * 8;
+	size_t pos = 0;
+	u32 v, max_sub, chroma;
+
+	if (ave_bit_get(rbsp, nbits, &pos, 4, &v) ||
+	    ave_bit_get(rbsp, nbits, &pos, 3, &max_sub) ||
+	    ave_bit_get(rbsp, nbits, &pos, 1, &v))
+		return -1;
+	if (max_sub)
+		return -1;
+	if (ave_bit_get(rbsp, nbits, &pos, 32, &v) ||
+	    ave_bit_get(rbsp, nbits, &pos, 32, &v) ||
+	    ave_bit_get(rbsp, nbits, &pos, 32, &v) ||
+	    ave_bit_ue(rbsp, nbits, &pos, &v) ||
+	    ave_bit_ue(rbsp, nbits, &pos, &chroma))
+		return -1;
+	if (chroma == 3 && ave_bit_get(rbsp, nbits, &pos, 1, &v))
+		return -1;
+	if (ave_bit_ue(rbsp, nbits, &pos, &v) ||
+	    ave_bit_ue(rbsp, nbits, &pos, &v))
+		return -1;
+	sp->flag = pos;
+	if (ave_bit_get(rbsp, nbits, &pos, 1, &v))
+		return -1;
+	if (v) {
+		for (int i = 0; i < 4; i++)
+			if (ave_bit_ue(rbsp, nbits, &pos, &v))
+				return -1;
+	}
+	sp->tail = pos;
+	return 0;
+}
+
+/*
+ * The firmware was told to encode the aligned picture with crop fields of 0,
+ * so its SPS describes cw x ch. Rewrite frame_cropping / the conformance
+ * window to the visible rectangle. Offsets are chroma samples for 4:2:0,
+ * the same units the old command used. The tail, including the rbsp stop
+ * bit, is copied through. A failure leaves @buf alone.
+ */
+static int ave_rewrite_crop(u8 *buf, size_t room, size_t *len, bool hevc,
+			    u32 right, u32 bottom)
+{
+	u8 rbsp[256], rebuilt[320], escaped[384];
+	size_t i = 0;
+
+	if (!buf || !len || !*len || *len > room)
+		return -1;
+	while (i + 4 < *len) {
+		unsigned int sc = ave_start_code(buf, *len, i);
+		unsigned int hdr = hevc ? 2 : 1;
+		struct ave_crop_span sp;
+		size_t nal, next, nal_len, rbsp_len, nal_bits, out_bits = 0;
+		u32 type;
+
+		if (!sc) {
+			i++;
+			continue;
+		}
+		nal = i + sc;
+		next = nal + 1;
+		while (next < *len && !ave_start_code(buf, *len, next))
+			next++;
+		if (nal + hdr > *len)
+			return -1;
+		type = hevc ? (buf[nal] >> 1) & 0x3f : buf[nal] & 0x1f;
+		if (type != (hevc ? 33 : 7)) {
+			i = next;
+			continue;
+		}
+		nal_len = next - nal;
+		if (nal_len < hdr + 1 ||
+		    ave_rbsp_unescape(buf + nal + hdr, nal_len - hdr, rbsp, sizeof(rbsp),
+				      &rbsp_len))
+			return -1;
+		if (hevc ? ave_hevc_crop_span(rbsp, rbsp_len, &sp) :
+			   ave_h264_crop_span(rbsp, rbsp_len, &sp))
+			return -1;
+		nal_bits = rbsp_len * 8;
+		if (sp.tail > nal_bits)
+			return -1;
+		memset(rebuilt, 0, sizeof(rebuilt));
+		if (ave_bit_copy(rebuilt, sizeof(rebuilt) * 8, &out_bits, rbsp, nal_bits, 0,
+				 sp.flag) ||
+		    ave_bit_put(rebuilt, sizeof(rebuilt) * 8, &out_bits, 1, 1) ||
+		    ave_bit_ue_put(rebuilt, sizeof(rebuilt) * 8, &out_bits, 0) ||
+		    ave_bit_ue_put(rebuilt, sizeof(rebuilt) * 8, &out_bits, right) ||
+		    ave_bit_ue_put(rebuilt, sizeof(rebuilt) * 8, &out_bits, 0) ||
+		    ave_bit_ue_put(rebuilt, sizeof(rebuilt) * 8, &out_bits, bottom) ||
+		    ave_bit_copy(rebuilt, sizeof(rebuilt) * 8, &out_bits, rbsp, nal_bits,
+				 sp.tail, nal_bits - sp.tail))
+			return -1;
+		return ave_stamp_commit(buf, room, len, nal, nal_len, next, hdr, rebuilt,
+					out_bits, escaped, sizeof(escaped));
+	}
+	return -1;
+}
+
+/* Visible size back into the output SPS. Never fails the frame. */
+static void ave_stamp_visible_crop(struct ave_ctx *ctx, u8 *buf, size_t room,
+				   size_t *len)
+{
+	const struct ave_params *p = &ctx->sess->p;
+	u32 right = (p->cw - p->width) / 2;
+	u32 bottom = (p->ch - p->height) / 2;
+
+	if (p->cw == p->width && p->ch == p->height)
+		return;
+	if (!ave_rewrite_crop(buf, room, len, p->codec == AVE_CODEC_HEVC, right, bottom))
+		return;
+	dev_warn_ratelimited(ctx->ave->dev,
+			     "SPS crop patch failed (%u,%u of %ux%u); delivering the coded size\n",
+			     right, bottom, p->cw, p->ch);
 }
 
 /*
@@ -2056,6 +2362,9 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 			return -EPROTO;
 		memcpy(out, sess->param_sets.cpu, result.parameter_set_bytes);
 		ps = result.parameter_set_bytes;
+		/* Crop before VUI: the timing stamp walks the buffer afterwards. */
+		if (ave_geom_fix_on())
+			ave_stamp_visible_crop(ctx, out, room, &ps);
 		if (hevc)
 			ave_hevc_stamp_timing(out, room, &ps, sess->p.fps_num,
 					      sess->p.fps_den);

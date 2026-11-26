@@ -648,7 +648,7 @@ static void ave_6070_start_process_fields(struct kunit *test)
 				KUNIT_EXPECT_EQ(test,
 						get_unaligned_le32(start +
 								     sl->h264_slice_map_end),
-						sess->p.height);
+						sess->p.ch);
 				KUNIT_EXPECT_EQ(test,
 						get_unaligned_le32(start + sl->h264_sve_count), 1U);
 				KUNIT_EXPECT_EQ(test,
@@ -695,7 +695,7 @@ static void ave_6070_start_process_fields(struct kunit *test)
 						get_unaligned_le32(start + sl->h264_direct), 1U);
 				KUNIT_EXPECT_EQ(test,
 						get_unaligned_le32(start + sl->h264_crop_bottom),
-						(sess->p.ch - sess->p.height) / 2);
+						0U);
 				KUNIT_EXPECT_EQ(test, start[sl->h264_fw_header], 1U);
 				KUNIT_EXPECT_EQ(test,
 						get_unaligned_le32(start + sl->h264_cabac), 1U);
@@ -712,7 +712,7 @@ static void ave_6070_start_process_fields(struct kunit *test)
 						DIV_ROUND_UP(sess->p.cw, 32));
 				KUNIT_EXPECT_EQ(test,
 						get_unaligned_le32(start + sl->hevc_conf_bottom),
-						(sess->p.ch - sess->p.height) / 2);
+						0U);
 			}
 
 			if (codec == AVE_CODEC_H264 && !size) {

@@ -762,6 +762,16 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	u32 depth = p->bit_depth ?: 8;
 	u32 crop_r = (p->cw - p->width) / 2, crop_b = (p->ch - p->height) / 2;
 	bool crop = crop_r || crop_b;
+	/*
+	 * 6070 cannot split the SPS crop from the encoder crop. A nonzero
+	 * value drifts every inter frame by 3 * crop_b luma rows (measured:
+	 * crop_b 1 -> +3 per P frame, crop_b 6 -> +18 on the first P).
+	 * Leave the fields 0 and patch the output SPS. Older layouts keep
+	 * the real offsets; their reference image must not move.
+	 */
+	bool geom = fw->kind == AVE_LAYOUT_6070 && ave_geom_fix_on();
+	u32 cmd_r = geom ? 0 : crop_r, cmd_b = geom ? 0 : crop_b;
+	bool cmd_crop = geom ? false : crop;
 	const struct ave_start_layout *l = &fw->start[p->codec - 1];
 
 	ave_start_put32(cmd, l->codec, p->codec);
@@ -974,7 +984,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		ave_start_put32(cmd, l->h264_input_bit_depth, depth);
 		ave_start_put32(cmd, l->h264_parameter_set_count, 1);
 		ave_start_put32(cmd, l->h264_slice_map_count, 1);
-		ave_start_put32(cmd, l->h264_slice_map_end, p->height);
+		ave_start_put32(cmd, l->h264_slice_map_end, geom ? p->ch : p->height);
 		/* The input format follows the SPS chroma and depth fields. */
 		ave_start_put32(cmd, l->h264_input_format, 16);
 		if (l->h264_multipass_inactive)
@@ -1052,11 +1062,11 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 				p->bframes ? AVE_6070_REORDER_DEPTH : 0);
 		ave_start_put32(cmd, l->h264_vui_max_dec_buffering,
 				p->bframes ? AVE_6070_REORDER_REFS : 0);
-		ave_start_put8(cmd, l->h264_crop, crop);
+		ave_start_put8(cmd, l->h264_crop, cmd_crop);
 		ave_start_put32(cmd, l->h264_crop_left, 0);
-		ave_start_put32(cmd, l->h264_crop_right, crop_r);
+		ave_start_put32(cmd, l->h264_crop_right, cmd_r);
 		ave_start_put32(cmd, l->h264_crop_top, 0);
-		ave_start_put32(cmd, l->h264_crop_bottom, crop_b);
+		ave_start_put32(cmd, l->h264_crop_bottom, cmd_b);
 		ave_start_put8(cmd, l->h264_fw_header, 1);
 		ave_start_put32(cmd, l->h264_header_len, 0);
 		ave_start_put32(cmd, l->h264_pps_id, 0);
@@ -1073,8 +1083,9 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	}
 
 	ave_start_put32(cmd, l->hevc_pad,
-			1 | (p->cw > p->width ? BIT(16) | BIT(18) : 0) |
-				(p->ch > p->height ? BIT(17) | BIT(19) : 0));
+			geom ? 1 :
+			       1 | (p->cw > p->width ? BIT(16) | BIT(18) : 0) |
+				       (p->ch > p->height ? BIT(17) | BIT(19) : 0));
 	ave_start_put32(cmd, l->hevc_profile_a, p->profile);
 	ave_start_put32(cmd, l->hevc_profile_b, p->profile);
 	if (fw->kind == AVE_LAYOUT_6070) {
@@ -1114,11 +1125,11 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->hevc_height, p->ch);
 	ave_start_put32(cmd, l->hevc_width_ctb, DIV_ROUND_UP(p->cw, 32));
 	ave_start_put32(cmd, l->hevc_height_ctb, DIV_ROUND_UP(p->ch, 32));
-	ave_start_put32(cmd, l->hevc_conf, crop);
+	ave_start_put32(cmd, l->hevc_conf, cmd_crop);
 	ave_start_put32(cmd, l->hevc_conf_left, 0);
-	ave_start_put32(cmd, l->hevc_conf_right, crop_r);
+	ave_start_put32(cmd, l->hevc_conf_right, cmd_r);
 	ave_start_put32(cmd, l->hevc_conf_top, 0);
-	ave_start_put32(cmd, l->hevc_conf_bottom, crop_b);
+	ave_start_put32(cmd, l->hevc_conf_bottom, cmd_b);
 	ave_start_put32(cmd, l->hevc_chroma_format, AVE_6070_HEVC_CHROMA_420);
 	ave_start_put32(cmd, l->hevc_depth_luma, depth - 8);
 	ave_start_put32(cmd, l->hevc_depth_chroma, depth - 8);
@@ -1331,19 +1342,41 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 	}
 	ave_write_header(ctx, cmd, AVE_OP_PROCESS, fw->process_subtype + slot,
 			 0, ave_session_arg2(ctx));
-	/* Input picture: NV12, chroma right after p->height luma lines. */
-	ave_put64(cmd, l->y, y);
-	ave_put32(cmd, l->y + 8,
-		  fw->kind == AVE_LAYOUT_6070 ? p->stride : p->stride * p->height);
-	ave_put32(cmd, l->y + 12,
-		  fw->kind == AVE_LAYOUT_6070 ? 0 : p->stride);
-	ave_put64(cmd, l->uv, y + p->stride * p->height);
-	ave_put32(cmd, l->uv + 8,
-		  fw->kind == AVE_LAYOUT_6070 ? p->stride : p->stride * p->height / 2);
-	ave_put32(cmd, l->uv + 12,
-		  fw->kind == AVE_LAYOUT_6070 ? 0 : p->stride);
-	ave_put32(cmd, l->in_w, p->width);
-	ave_put32(cmd, l->in_h, p->height);
+	/*
+	 * Input picture: NV12, chroma right after the luma lines. 6070 ignores
+	 * the stride at y+8 and reads the width as the pitch, so a packed
+	 * frame publishes that pitch and its extended luma height. fw_pitch
+	 * and fw_luma_rows stay 0 for an aligned picture, and the command
+	 * is then the same as before.
+	 */
+	{
+		u32 pitch = p->stride;
+		u32 luma_rows = p->height;
+
+		if (fw->kind == AVE_LAYOUT_6070) {
+			if (s->fw_pitch)
+				pitch = s->fw_pitch;
+			if (s->fw_luma_rows)
+				luma_rows = s->fw_luma_rows;
+		}
+		ave_put64(cmd, l->y, y);
+		ave_put32(cmd, l->y + 8,
+			  fw->kind == AVE_LAYOUT_6070 ? pitch : p->stride * p->height);
+		ave_put32(cmd, l->y + 12,
+			  fw->kind == AVE_LAYOUT_6070 ? 0 : p->stride);
+		ave_put64(cmd, l->uv,
+			  y + (fw->kind == AVE_LAYOUT_6070 ?
+				       (u64)pitch * luma_rows :
+				       (u64)p->stride * p->height));
+		ave_put32(cmd, l->uv + 8,
+			  fw->kind == AVE_LAYOUT_6070 ? pitch :
+						       p->stride * p->height / 2);
+		ave_put32(cmd, l->uv + 12,
+			  fw->kind == AVE_LAYOUT_6070 ? 0 : p->stride);
+		ave_put32(cmd, l->in_w, p->width);
+		ave_put32(cmd, l->in_h,
+			  fw->kind == AVE_LAYOUT_6070 ? luma_rows : p->height);
+	}
 	if (l->src_neighbor_data) {
 		for (unsigned int set = 0; set < AVE_NEIGHBOUR_SETS; set++) {
 			ave_put64(cmd, l->src_neighbor_info + set * sizeof(u64),

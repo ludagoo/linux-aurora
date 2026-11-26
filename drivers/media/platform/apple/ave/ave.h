@@ -398,6 +398,8 @@ struct ave_dev {
 	struct ave_reply last_reply; /* for the debug state dump */
 	unsigned int scalar_next;
 	struct ave_ctx *sessions[AVE_MAX_SESSIONS];
+	/* S_FMT / REQBUFS reservations that are not in sessions[] yet. */
+	unsigned int held_count;
 	u8 msg[AVE_MSG_MAX];
 	u32 msg_len;
 
@@ -495,6 +497,15 @@ struct ave_slot {
 	struct ave_buf aux; /* H.264 per-frame buffer, HEVC slice headers */
 	struct ave_buf extra; /* counted layout: per-slot 16 KiB buffer */
 	struct ave_buf bounce; /* input copied to the encoder's stride */
+	/*
+	 * 6070 only. Packed, edge-extended picture when the V4L2 stride is
+	 * wider than the width or the height is not a multiple of 16.
+	 * fw_pitch and fw_luma_rows are 0 when the command should use
+	 * p->stride and p->height (the kunit image never sets them).
+	 */
+	struct ave_buf coded_src;
+	u32 fw_pitch;
+	u32 fw_luma_rows;
 	struct vb2_v4l2_buffer *src;
 	struct vb2_v4l2_buffer *dst; /* MCTF: the firmware writes the frame here */
 	struct ave_vb2_mem *input_mem; /* independent firmware mapping reference */
@@ -631,6 +642,8 @@ struct ave_ctx {
 	bool prioritize_speed;
 
 	struct ave_session *sess;
+	/* This fd reserved one session at S_FMT or REQBUFS. Not a sessions[] entry. */
+	bool slot_held;
 	bool mctf; /* an MCTF context, on the MCTF video device */
 	s32 mctf_level;
 	u32 mctf_strength;
@@ -745,6 +758,7 @@ int ave_sess_free_slot(struct ave_session *sess);
 void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply);
 int ave_sess_input(struct ave_ctx *ctx, unsigned int slot,
 		   struct vb2_v4l2_buffer *src, dma_addr_t *input);
+bool ave_geom_fix_on(void);
 int ave_sess_output(struct ave_ctx *ctx, unsigned int slot,
 		    struct vb2_v4l2_buffer *dst, bool *keyframe);
 void ave_sess_prepare_slot(struct ave_session *sess, unsigned int slot);

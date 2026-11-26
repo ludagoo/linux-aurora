@@ -25,12 +25,24 @@
 #define AVE_NAME		"apple-ave"
 
 /*
- * Frame size limits and input stride alignment: the range the encoder was
- * seen working at (320x240 up to the 2408x1506 panel), with a little room.
- * Larger sizes need buffer sizes nobody has checked yet.
+ * Frame size limits and input stride alignment. Width must be a whole
+ * number of macroblocks (checked at session start). Height may be any
+ * even value. On 6070 the firmware encodes ALIGN(height, 16) and treats
+ * the width as the pitch. A nonzero crop field drifts every inter frame
+ * by 3 * crop_bottom luma rows, and that field is shared with the SPS, so
+ * the driver leaves it 0, edge-extends a packed input to the coded size,
+ * and patches the visible rectangle into the output SPS. 320x180 then
+ * decodes as 320x180.
+ *
+ * The floor is the smallest size measured on t6021 6070 without a pipe
+ * hang: 256x144 encodes, and 160x90 hangs the pipe. A hang leaves that
+ * core broken until reboot (the keepalive reference blocks the
+ * runtime-suspend recovery), so sizes below this stay refused at
+ * TRY/S_FMT. The ceiling is the 2408x1506 panel with room. Larger sizes
+ * need buffer sizes nobody has checked yet.
  */
-#define AVE_MIN_W		320
-#define AVE_MIN_H		240
+#define AVE_MIN_W		256
+#define AVE_MIN_H		144
 #define AVE_MAX_W		4096
 #define AVE_MAX_H		2304
 #define AVE_STEP		16
